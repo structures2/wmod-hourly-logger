@@ -1,0 +1,62 @@
+# Public-repo fair-use hourly logger. No secrets.
+# Starts early and waits, because GitHub cron is often late around :00 and
+# the shortest official schedule interval is 5 minutes.
+# Expected runner time: ~2 min (T-30 job) + ~11 min (settle job) per hour,
+# about 5-6 hours/day, not a 24/7 loop.
+name: hourly-index
+
+on:
+  schedule:
+    # T-30 snapshot. 8 minutes of jitter budget before :30.
+    - cron: "22 * * * *"
+    # T-10, then wait for T-5, T-2, T-1, T+0. Do not schedule at minute 0:
+    # GitHub documents high load at the start of every hour.
+    - cron: "50 * * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "t30, settle, or once"
+        required: false
+        default: "once"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: hourly-index
+  cancel-in-progress: false
+
+jobs:
+  log:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 8
+      - name: Snapshot public Kalshi index and ladder
+        env:
+          MODE: ${{ github.event.inputs.mode || '' }}
+          SCHEDULE: ${{ github.event.schedule || '' }}
+        run: python3 log_hourly.py
+      - name: Commit snapshots
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          mkdir -p data
+          git add data/
+          if git diff --cached --quiet; then
+            echo "no new rows"
+            exit 0
+          fi
+          git commit -m "log $(date -u +%Y-%m-%dT%H:%MZ)"
+          i=0
+          while [ "$i" -lt 5 ]; do
+            if git pull --rebase --autostash origin "${GITHUB_REF_NAME}" && git push; then
+              exit 0
+            fi
+            i=$((i+1))
+            sleep $((i*5))
+          done
+          exit 1
